@@ -1,0 +1,53 @@
+name: Release CS 1.6 iOS
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  pack:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Get engine ipa
+        run: |
+          set -euo pipefail
+          curl -sSL -o xash.ipa \
+            https://github.com/FWGS/xash3d-fwgs/releases/download/continuous/xash3d-fwgs-ios-arm64.ipa
+          ls -l xash.ipa
+
+      - name: Get icon art
+        run: |
+          set -euo pipefail
+          curl -sSL -o icon-src.jpg \
+            https://www.codebuff.com/api/v1/generate-image/c880d29e-8f65-4883-bd33-9b31da3b87ae.jpg
+          ls -l icon-src.jpg
+
+      - name: Install Pillow
+        run: pip install pillow
+
+      - name: Pack app
+        run: python3 tools/pack_cs16.py
+
+      - name: Check result
+        run: |
+          set -euo pipefail
+          unzip -l CS16-iOS-1.6.ipa | grep -E 'AppIcon60x60@3x.png|Info.plist'
+          python3 -c "import plistlib,zipfile; z=zipfile.ZipFile('CS16-iOS-1.6.ipa'); i=plistlib.loads(z.read('Payload/Launcher.app/Info.plist')); print('name:', i['CFBundleDisplayName'], '| id:', i['CFBundleIdentifier'], '| entries:', len(z.namelist()))"
+
+      - name: Publish release asset
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: cs16-1.6
+          name: CS 1.6 iOS (unsigned)
+          body: |
+            CS 1.6 iOS. App name: CS 1.6. Engine: Xash3D FWGS.
+            Unsigned. Sign it yourself with Sideloadly or AltStore.
+            Game data (cstrike, valve) is not included.
+          prerelease: true
+          files: CS16-iOS-1.6.ipa
