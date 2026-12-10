@@ -41,13 +41,9 @@ jobs:
           python3 -c "import plistlib,zipfile; z=zipfile.ZipFile('CS16-iOS-1.6.ipa'); i=plistlib.loads(z.read('Payload/Launcher.app/Info.plist')); print('name:', i['CFBundleDisplayName'], '| id:', i['CFBundleIdentifier'], '| entries:', len(z.namelist()))"
 
       - name: Publish release asset
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: cs16-1.6
-          name: CS 1.6 iOS (unsigned)
-          body: |
-            CS 1.6 iOS. App name: CS 1.6. Engine: Xash3D FWGS.
-            Unsigned. Sign it yourself with Sideloadly or AltStore.
-            Game data (cstrike, valve) is not included.
-          prerelease: true
-          files: CS16-iOS-1.6.ipa
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          gh release upload cs16-1.6 CS16-iOS-1.6.ipa --clobber --repo "$GITHUB_REPOSITORY"
+          gh release view cs16-1.6 --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name'
