@@ -1,0 +1,49 @@
+name: Build CS16 iOS libs
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build-cs16:
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Clone cs16-client
+        run: git clone --recursive --depth 1 https://github.com/FWGS/cs16-client cs16-client
+
+      - name: Configure (iOS arm64)
+        run: |
+          set -euo pipefail
+          cmake -S cs16-client -B cs16-build \
+            -DCMAKE_SYSTEM_NAME=iOS \
+            -DCMAKE_OSX_ARCHITECTURES=arm64 \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=13.0 \
+            -DCMAKE_OSX_SYSROOT=iphoneos \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DMAC=0 \
+            -DXASH_COMPAT=1 \
+            -DMAINUI_USE_STB=1 \
+            -DCMAKE_INSTALL_PREFIX="$PWD/cs16-out"
+
+      - name: Build
+        run: cmake --build cs16-build -j 3
+
+      - name: Install
+        run: cmake --install cs16-build
+
+      - name: Show outputs
+        run: |
+          set -euo pipefail
+          find cs16-out -type f | sort
+          find cs16-out -name '*.dylib' -exec file {} \;
+
+      - name: Upload libs
+        uses: actions/upload-artifact@v4
+        with:
+          name: cs16-ios-libs
+          path: cs16-out
+          if-no-files-found: error
+          retention-days: 14
