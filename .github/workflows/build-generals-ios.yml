@@ -1,0 +1,119 @@
+name: Build Generals ZH iOS (unsigned IPA)
+
+on:
+  workflow_dispatch:
+
+env:
+  VCPKG_ROOT: ${{ github.workspace }}/vcpkg
+  VULKAN_SDK: ${{ github.workspace }}/VulkanSDK/macOS
+
+jobs:
+  build-ios:
+    runs-on: macos-15
+    timeout-minutes: 300
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Clone game source (GeneralsX iOS fork)
+        run: |
+          set -euo pipefail
+          git clone https://github.com/lamassuiqnf/GeneralsZH-iOS-Unsigned.git src
+          cd src
+          git submodule update --init --depth 1
+
+      - name: Cache vcpkg
+        id: cache-vcpkg
+        uses: actions/cache@v4
+        with:
+          path: |
+            vcpkg
+            src/build/ios-vulkan/_deps
+          key: ${{ runner.os }}-gzh-vcpkg-${{ hashFiles('src/CMakePresets.json') }}
+
+      - name: Setup vcpkg
+        run: |
+          set -euo pipefail
+          if [[ "${{ steps.cache-vcpkg.outputs.cache-hit }}" == "true" ]]; then
+            git -C "$VCPKG_ROOT" fetch --unshallow 2>/dev/null || true
+          else
+            git clone https://github.com/microsoft/vcpkg "$VCPKG_ROOT"
+            "$VCPKG_ROOT/bootstrap-vcpkg.sh" -disableMetrics
+          fi
+
+      - name: Cache Vulkan SDK
+        id: cache-vulkan
+        uses: actions/cache@v4
+        with:
+          path: VulkanSDK
+          key: ${{ runner.os }}-vulkan-sdk-1.4.309.0
+
+      - name: Download Vulkan SDK
+        if: steps.cache-vulkan.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          curl -sSL https://sdk.lunarg.com/sdk/download/1.4.309.0/mac/vulkansdk-macos-1.4.309.0.zip -o /tmp/vulkan.zip
+          mkdir -p VulkanSDK
+          unzip -q /tmp/vulkan.zip -d VulkanSDK/
+          ls VulkanSDK/
+
+      - name: Select Xcode
+        run: |
+          set -euo pipefail
+          for app in /Applications/Xcode_16.4.app /Applications/Xcode_16.3.app /Applications/Xcode_16.2.app /Applications/Xcode.app; do
+            if [[ -d "$app" ]]; then
+              sudo xcode-select -s "$app"
+              xcodebuild -version
+              exit 0
+            fi
+          done
+          ls /Applications/Xcode*.app 2>/dev/null || true
+          exit 1
+
+      - name: Install tools
+        run: brew install cmake ninja meson pkgconf xcodegen glslang
+
+      - name: Fetch MoltenVK (iOS)
+        working-directory: src
+        run: |
+          set -euo pipefail
+          ./scripts/build/ios/fetch-moltenvk.sh
+          MVK_STATIC="$HOME/GeneralsX/MoltenVK/MoltenVK/MoltenVK/static/MoltenVK.xcframework/ios-arm64/libMoltenVK.a"
+          if [[ -f "$MVK_STATIC" ]]; then
+            mkdir -p "$VULKAN_SDK/lib/MoltenVK.xcframework/ios-arm64"
+            cp "$MVK_STATIC" "$VULKAN_SDK/lib/MoltenVK.xcframework/ios-arm64/libMoltenVK.a"
+            echo "MoltenVK static lib staged"
+          else
+            ls -la "$HOME/GeneralsX/MoltenVK/MoltenVK/MoltenVK/" || true
+            exit 1
+          fi
+
+      - name: Stage fonts
+        working-directory: src
+        run: ./scripts/build/ios/stage-fonts.sh
+
+      - name: Configure CMake (iOS)
+        working-directory: src
+        run: cmake --preset ios-vulkan -DCMAKE_OSX_DEPLOYMENT_TARGET=17.0
+
+      - name: Build engine
+        working-directory: src
+        run: cmake --build build/ios-vulkan --target z_generals
+
+      - name: Package unsigned IPA
+        working-directory: src
+        run: |
+          set -euo pipefail
+          rm -rf ios/branding
+          sed -i '' 's/IPAFire 2026/community build/g; s/IPAFire/Generals ZH/g' scripts/build/ios/make-unsigned-ipa.sh
+          chmod +x scripts/build/ios/make-unsigned-ipa.sh
+          GX_BUNDLE_ID=com.cnc.generalszh ./scripts/build/ios/make-unsigned-ipa.sh
+          unzip -l build/ios-vulkan/GeneralsZH-iOS.ipa | grep -q 'Payload/GeneralsXZH.app/Info.plist'
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: GeneralsZH-iOS-ipa
+          path: src/build/ios-vulkan/GeneralsZH-iOS.ipa
+          if-no-files-found: error
+          retention-days: 14
