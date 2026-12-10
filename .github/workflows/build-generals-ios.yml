@@ -5,7 +5,7 @@ on:
 
 env:
   VCPKG_ROOT: ${{ github.workspace }}/vcpkg
-  VULKAN_SDK: ${{ github.workspace }}/VulkanSDK/macOS
+  VULKAN_SDK: ${{ github.workspace }}/VulkanSDK/sdk/macOS
 
 jobs:
   build-ios:
@@ -46,16 +46,29 @@ jobs:
         uses: actions/cache@v4
         with:
           path: VulkanSDK
-          key: ${{ runner.os }}-vulkan-sdk-1.4.309.0
+          key: ${{ runner.os }}-vulkan-sdk-installed-1.4.309.0
 
-      - name: Download Vulkan SDK
+      - name: Install Vulkan SDK (unattended)
         if: steps.cache-vulkan.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
           curl -sSL https://sdk.lunarg.com/sdk/download/1.4.309.0/mac/vulkansdk-macos-1.4.309.0.zip -o /tmp/vulkan.zip
-          mkdir -p VulkanSDK
-          unzip -q /tmp/vulkan.zip -d VulkanSDK/
-          ls VulkanSDK/
+          rm -rf /tmp/vsdk && mkdir -p /tmp/vsdk
+          unzip -q /tmp/vulkan.zip -d /tmp/vsdk
+          APP="$(ls -d /tmp/vsdk/*.app | head -1)"
+          EXE="$(basename "${APP%.app}")"
+          "$APP/Contents/MacOS/${EXE}" --root "$GITHUB_WORKSPACE/VulkanSDK/sdk" \
+            --accept-licenses --default-answer --confirm-command install
+          rm -rf /tmp/vsdk /tmp/vulkan.zip
+
+      - name: Check Vulkan SDK
+        run: |
+          set -euo pipefail
+          ls "$VULKAN_SDK" | head
+          test -f "$VULKAN_SDK/lib/libMoltenVK.dylib"
+          test -d "$VULKAN_SDK/include/vulkan"
+          test -f "$VULKAN_SDK/include/vulkan/vulkan.h"
+          echo "Vulkan SDK OK at $VULKAN_SDK"
 
       - name: Select Xcode
         run: |
@@ -73,7 +86,7 @@ jobs:
       - name: Install tools
         run: brew install cmake ninja meson pkgconf xcodegen glslang
 
-      - name: Fetch MoltenVK (iOS)
+      - name: Fetch MoltenVK (iOS) and stage static lib
         working-directory: src
         run: |
           set -euo pipefail
@@ -82,7 +95,7 @@ jobs:
           if [[ -f "$MVK_STATIC" ]]; then
             mkdir -p "$VULKAN_SDK/lib/MoltenVK.xcframework/ios-arm64"
             cp "$MVK_STATIC" "$VULKAN_SDK/lib/MoltenVK.xcframework/ios-arm64/libMoltenVK.a"
-            echo "MoltenVK static lib staged"
+            echo "MoltenVK iOS static lib staged"
           else
             ls -la "$HOME/GeneralsX/MoltenVK/MoltenVK/MoltenVK/" || true
             exit 1
