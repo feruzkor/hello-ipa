@@ -4,6 +4,11 @@ on:
   workflow_dispatch:
   push:
     branches: [generals-ios]
+    paths:
+      - '.github/workflows/setup-screen-test.yml'
+      - 'generals/setup-screen.patch'
+      - 'generals/test/**'
+      - 'generals/retry-shots.txt'
 
 permissions:
   contents: write
@@ -14,7 +19,7 @@ concurrency:
 
 jobs:
   test:
-    runs-on: macos-15
+    runs-on: macos-26
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v6

@@ -4,6 +4,10 @@ on:
   workflow_dispatch:
   push:
     branches: [generals-ios]
+    paths:
+      - '.github/workflows/generals-ios.yml'
+      - 'generals/setup-screen.patch'
+      - 'generals/retry-ipa.txt'
 
 permissions:
   contents: write
