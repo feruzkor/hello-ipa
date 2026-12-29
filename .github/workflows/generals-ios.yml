@@ -6,7 +6,11 @@ on:
     branches: [generals-ios]
 
 permissions:
-  contents: read
+  contents: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   build:
@@ -20,6 +24,7 @@ jobs:
 
       - name: Get the engine source and apply the patch
         run: |
+          exec > >(tee -a "$RUNNER_TEMP/log.txt") 2>&1
           mv _patch "$RUNNER_TEMP/patch"
           git init -q .
           git remote add origin https://github.com/Pinaypal/GENERALS-IOS.git
@@ -30,6 +35,7 @@ jobs:
 
       - name: Select Xcode Version
         run: |
+          exec > >(tee -a "$RUNNER_TEMP/log.txt") 2>&1
           sudo xcode-select -s /Applications/Xcode_16.2.app/Contents/Developer 2>/dev/null || \
           sudo xcode-select -s /Applications/Xcode_16.1.app/Contents/Developer 2>/dev/null || \
           sudo xcode-select -s /Applications/Xcode_16.0.app/Contents/Developer 2>/dev/null || \
@@ -38,11 +44,13 @@ jobs:
 
       - name: Checkout DXVK Fork Submodule
         run: |
+          exec > >(tee -a "$RUNNER_TEMP/log.txt") 2>&1
           echo "Checking out references/fbraz3-dxvk submodule recursively..."
           git submodule update --init --recursive references/fbraz3-dxvk
 
       - name: Install Build Tools
         run: |
+          exec > >(tee -a "$RUNNER_TEMP/log.txt") 2>&1
           echo "Installing iOS build prerequisites..."
           echo "/opt/homebrew/bin" >> $GITHUB_PATH
           echo "$HOME/.local/bin" >> $GITHUB_PATH
@@ -90,6 +98,7 @@ jobs:
       - name: Install LunarG Vulkan SDK
         if: steps.cache-vulkan-sdk.outputs.cache-hit != 'true'
         run: |
+          exec > >(tee -a "$RUNNER_TEMP/log.txt") 2>&1
           echo "Downloading LunarG Vulkan SDK 1.4.341.1..."
           VULKAN_ZIP="/tmp/vulkansdk-macos-1.4.341.1.zip"
           VULKAN_URL="https://sdk.lunarg.com/sdk/download/1.4.341.1/mac/vulkansdk-macos-1.4.341.1.zip"
@@ -109,6 +118,7 @@ jobs:
 
       - name: Locate Vulkan SDK
         run: |
+          exec > >(tee -a "$RUNNER_TEMP/log.txt") 2>&1
           SDK_DIR="$HOME/VulkanSDK/1.4.341.1/macOS"
           if [ ! -d "$SDK_DIR" ]; then
             SDK_DIR="$HOME/VulkanSDK/1.4.341.1"
@@ -124,6 +134,7 @@ jobs:
 
       - name: Unshallow vcpkg for versioning
         run: |
+          exec > >(tee -a "$RUNNER_TEMP/log.txt") 2>&1
           if [ -d "$VCPKG_ROOT/.git" ]; then
             echo "Unshallowing vcpkg repository for manifest version resolution..."
             git -C "$VCPKG_ROOT" fetch --unshallow || true
@@ -131,22 +142,26 @@ jobs:
 
       - name: Fetch Dynamic MoltenVK & Stage Fonts
         run: |
+          exec > >(tee -a "$RUNNER_TEMP/log.txt") 2>&1
           chmod +x scripts/build/ios/*.sh
           ./scripts/build/ios/fetch-moltenvk.sh
           ./scripts/build/ios/stage-fonts.sh
 
       - name: Configure CMake (ios-vulkan preset)
         run: |
+          exec > >(tee -a "$RUNNER_TEMP/log.txt") 2>&1
           NINJA_BIN=$(which ninja || echo "/opt/homebrew/bin/ninja")
           echo "Using ninja at: $NINJA_BIN"
           cmake --preset ios-vulkan -DCMAKE_MAKE_PROGRAM="$NINJA_BIN"
 
       - name: Compile Generals Zero Hour Engine
         run: |
+          exec > >(tee -a "$RUNNER_TEMP/log.txt") 2>&1
           cmake --build build/ios-vulkan --target z_generals --config RelWithDebInfo
 
       - name: Package Unsigned iOS IPA
         run: |
+          exec > >(tee -a "$RUNNER_TEMP/log.txt") 2>&1
           BUNDLE_ID=""
           if [ -z "$BUNDLE_ID" ]; then
             BUNDLE_ID="com.cnc.generalszh"
@@ -165,3 +180,9 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+      - name: Publish results
+        if: always()
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          JOB_STATUS: ${{ job.status }}
+        run: bash "$RUNNER_TEMP/patch/generals/publish-results.sh" ipa "$RUNNER_TEMP/log.txt" build/GeneralsXZH-unsigned.ipa LICENSE.md
