@@ -1,0 +1,14 @@
+/Users/runner/work/hello-ipa/hello-ipa/Setup.app: replacing existing signature
+2026-12-29 16:17:18.612 Setup[4210:17727] GXTEST hook=1
+TIMEOUT web: ZIP fayl emas
+2026-12-29 16:18:51.087 Setup[4970:20038] GXTEST state=0 progress=Ulanmoqda… message=unknown error
+2026-12-29 16:18:52.086 Setup[4970:20038] GXTEST state=0 progress=Ulanmoqda… message=unknown error
+2026-12-29 16:18:53.087 Setup[4970:20038] GXTEST state=0 progress=Ulanmoqda… message=unknown error
+2026-12-29 16:18:54.086 Setup[4970:20038] GXTEST state=0 progress=Ulanmoqda… message=unknown error
+2026-12-29 16:18:55.088 Setup[4970:20038] GXTEST state=0 progress=Ulanmoqda… message=unknown error
+pause failed
+2026-12-29 16:19:20.632 Setup[8463:28726] GXTEST state=1 progress=Ulanmoqda… message=Ilovadan chiqsangiz ham yuklash davom etadi. Uni ilovalar ro'yxatidan surib yopmang.
+resume failed
+total 0
+cmp: /Users/runner/Library/Developer/CoreSimulator/Devices/FE35E0E6-E9D0-43D9-B622-8DC82794E7D8/data/Containers/Data/Application/855E64CE-4391-4277-8B20-3D30150F022A/Documents/GameData/INIZH.big: No such file or directory
+FAIL=1
