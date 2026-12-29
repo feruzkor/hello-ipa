@@ -418,12 +418,13 @@ index 0000000..cb072de
 +std::string GXRunSetup(const std::string &bundleData);
 diff --git a/GeneralsMD/Code/Main/GXSetup.mm b/GeneralsMD/Code/Main/GXSetup.mm
 new file mode 100644
-index 0000000..7614e21
+index 0000000..4611309
 --- /dev/null
 +++ b/GeneralsMD/Code/Main/GXSetup.mm
-@@ -0,0 +1,709 @@
+@@ -0,0 +1,710 @@
 +// First-run setup screen for iOS: background download from the player's own
 +// link, or manual import from Files. GPL v3, see LICENSE.md.
++#import <QuartzCore/QuartzCore.h>
 +#import <UIKit/UIKit.h>
 +#import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 +#import <objc/runtime.h>
@@ -981,7 +982,7 @@ index 0000000..7614e21
 +	NSString *dataDir = GXDataDir();
 +	dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
 +		GXRemove(GXStagingPath());
-+		__block int shown = -1;
++		int shown = -1;
 +		gx::InstallResult r = work([&](uint64_t bytes, uint64_t total) {
 +			const int percent = total ? int(100.0 * double(bytes) / double(total)) : 0;
 +			if (percent != shown) {

@@ -19,22 +19,22 @@
 	[self performSelector:@selector(runSetup) withObject:nil afterDelay:0];
 	return YES;
 }
-- (UIViewController *)screen {
+- (NSObject *)screen {
 	for (UIScene *s in UIApplication.sharedApplication.connectedScenes)
 		for (UIWindow *w in ((UIWindowScene *)s).windows)
 			if ([w.rootViewController respondsToSelector:@selector(primaryTapped)]) return w.rootViewController;
 	return nil;
 }
-- (void)tap { [(id)self.screen primaryTapped]; }
+- (void)tap { [self.screen primaryTapped]; }
 - (void)report {
-	id s = self.screen;
+	NSObject *s = self.screen;
 	NSLog(@"GXTEST state=%ld progress=%@ message=%@", (long)[s state], [s progressLabel].text, [s messageLabel].text);
 }
 - (void)runSetup {
 	NSDictionary *env = NSProcessInfo.processInfo.environment;
 	if (env[@"GX_URL"]) {
 		[NSTimer scheduledTimerWithTimeInterval:2 repeats:NO block:^(NSTimer *t) {
-			[(id)self.screen link].text = env[@"GX_URL"];
+			[self.screen link].text = env[@"GX_URL"];
 			[self tap];
 		}];
 		if (env[@"GX_PAUSE"]) for (NSNumber *at in @[@12, @20])
