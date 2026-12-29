@@ -1,0 +1,1192 @@
+diff --git a/GeneralsMD/Code/Main/CMakeLists.txt b/GeneralsMD/Code/Main/CMakeLists.txt
+index 016a6a7..0fbaf7f 100644
+--- a/GeneralsMD/Code/Main/CMakeLists.txt
++++ b/GeneralsMD/Code/Main/CMakeLists.txt
+@@ -78,6 +78,20 @@ target_sources(z_generals PRIVATE
+     $<$<NOT:$<BOOL:${WIN32}>>:LinuxStubs.cpp>
+ )
+ 
++# iOS first-run setup screen (download or import of the player's game files)
++if(CMAKE_SYSTEM_NAME STREQUAL "iOS")
++    find_package(ZLIB REQUIRED)
++    target_sources(z_generals PRIVATE GXDataInstaller.cpp GXSetup.mm)
++    set_source_files_properties(GXDataInstaller.cpp PROPERTIES SKIP_PRECOMPILE_HEADERS ON)
++    # Compiled as CXX with an explicit language flag: the project does not enable OBJCXX.
++    set_source_files_properties(GXSetup.mm PROPERTIES
++        LANGUAGE CXX
++        SKIP_PRECOMPILE_HEADERS ON
++        COMPILE_FLAGS "-x objective-c++ -fobjc-arc"
++    )
++    target_link_libraries(z_generals PRIVATE ZLIB::ZLIB "-framework UIKit" "-framework UniformTypeIdentifiers")
++endif()
++
+ # RC files optional for MinGW builds
+ # Icon: LoadIcon() handles missing resource gracefully (uses default system icon)
+ # Manifest: DPI awareness metadata (nice to have but not essential)
+diff --git a/GeneralsMD/Code/Main/GXDataInstaller.cpp b/GeneralsMD/Code/Main/GXDataInstaller.cpp
+new file mode 100644
+index 0000000..d2fc1da
+--- /dev/null
++++ b/GeneralsMD/Code/Main/GXDataInstaller.cpp
+@@ -0,0 +1,328 @@
++// See GXDataInstaller.h. GPL v3, see LICENSE.md.
++#include "GXDataInstaller.h"
++
++#include <zlib.h>
++
++#include <algorithm>
++#include <cerrno>
++#include <cstdio>
++#include <filesystem>
++#include <memory>
++#include <strings.h>
++#include <sys/types.h>
++#include <vector>
++
++namespace fs = std::filesystem;
++
++namespace gx {
++namespace {
++
++struct FileCloser { void operator()(FILE *f) const { if (f) fclose(f); } };
++using File = std::unique_ptr<FILE, FileCloser>;
++
++bool sameName(const std::string &a, const char *b) { return strcasecmp(a.c_str(), b) == 0; }
++
++uint16_t u16(const uint8_t *p) { return uint16_t(p[0] | (p[1] << 8)); }
++uint32_t u32(const uint8_t *p) { return uint32_t(u16(p)) | (uint32_t(u16(p + 2)) << 16); }
++uint64_t u64(const uint8_t *p) { return uint64_t(u32(p)) | (uint64_t(u32(p + 4)) << 32); }
++
++bool readAt(FILE *f, uint64_t offset, void *out, size_t size) {
++	return fseeko(f, off_t(offset), SEEK_SET) == 0 && fread(out, 1, size, f) == size;
++}
++
++struct Entry {
++	std::string name;
++	uint16_t flags = 0, method = 0;
++	uint32_t crc = 0;
++	uint64_t packed = 0, size = 0, offset = 0;
++};
++
++// Turns an archive name into a safe relative path; empty means "skip".
++fs::path safePath(std::string name) {
++	std::replace(name.begin(), name.end(), '\\', '/');
++	fs::path out;
++	size_t pos = 0;
++	while (pos <= name.size()) {
++		size_t end = name.find('/', pos);
++		if (end == std::string::npos) end = name.size();
++		const std::string part = name.substr(pos, end - pos);
++		pos = end + 1;
++		if (part.empty() || part == ".") continue;
++		if (part == ".." || part == "__MACOSX" || part.find('\0') != std::string::npos) return {};
++		out /= part;
++	}
++	return out;
++}
++
++bool isWindowsProgram(const fs::path &path) {
++	const std::string ext = path.extension().string();
++	for (const char *skip : {".exe", ".dll", ".msi", ".bat", ".cmd", ".lnk"})
++		if (sameName(ext, skip)) return true;
++	return false;
++}
++
++InstallResult readDirectory(FILE *f, std::vector<Entry> &entries) {
++	uint8_t magic[4];
++	if (!readAt(f, 0, magic, 4) || magic[0] != 'P' || magic[1] != 'K') return InstallResult::NotZip;
++	if (fseeko(f, 0, SEEK_END) != 0) return InstallResult::CannotOpen;
++	const uint64_t fileSize = uint64_t(ftello(f));
++
++	const size_t tailSize = size_t(std::min<uint64_t>(fileSize, 65535 + 22));
++	std::vector<uint8_t> tail(tailSize);
++	if (tailSize < 22 || !readAt(f, fileSize - tailSize, tail.data(), tailSize)) return InstallResult::Damaged;
++	size_t end = tailSize - 22;
++	while (u32(&tail[end]) != 0x06054b50) {
++		if (end == 0) return InstallResult::Damaged;
++		--end;
++	}
++	const uint8_t *eocd = &tail[end];
++	const uint64_t eocdOffset = fileSize - tailSize + end;
++	uint64_t count = u16(eocd + 10), dirSize = u32(eocd + 12), dirOffset = u32(eocd + 16);
++	const uint16_t disk = u16(eocd + 4);
++
++	if (count == 0xFFFF || dirSize == 0xFFFFFFFF || dirOffset == 0xFFFFFFFF) {
++		uint8_t locator[20], end64[56];
++		if (eocdOffset >= 20 && readAt(f, eocdOffset - 20, locator, 20) && u32(locator) == 0x07064b50) {
++			if (!readAt(f, u64(locator + 8), end64, 56) || u32(end64) != 0x06064b50) return InstallResult::Damaged;
++			count = u64(end64 + 32);
++			dirSize = u64(end64 + 40);
++			dirOffset = u64(end64 + 48);
++		}
++	} else if (disk != 0) {
++		return InstallResult::Unsupported;  // split archive
++	}
++	if (dirSize > (64u << 20) || dirSize > fileSize || dirOffset > fileSize - dirSize || count > dirSize / 46)
++		return InstallResult::Damaged;
++
++	std::vector<uint8_t> dir(size_t(dirSize) + 1);
++	if (!readAt(f, dirOffset, dir.data(), size_t(dirSize))) return InstallResult::Damaged;
++	size_t pos = 0;
++	for (uint64_t i = 0; i < count; ++i) {
++		if (pos + 46 > dirSize || u32(&dir[pos]) != 0x02014b50) return InstallResult::Damaged;
++		const uint8_t *h = &dir[pos];
++		const size_t nameLen = u16(h + 28), extraLen = u16(h + 30), commentLen = u16(h + 32);
++		if (pos + 46 + nameLen + extraLen + commentLen > dirSize) return InstallResult::Damaged;
++		Entry e;
++		e.flags = u16(h + 8);
++		e.method = u16(h + 10);
++		e.crc = u32(h + 16);
++		e.packed = u32(h + 20);
++		e.size = u32(h + 24);
++		e.offset = u32(h + 42);
++		e.name.assign(reinterpret_cast<const char *>(h + 46), nameLen);
++
++		const uint8_t *x = h + 46 + nameLen, *xEnd = x + extraLen;
++		while (xEnd - x >= 4) {
++			const uint16_t id = u16(x), len = u16(x + 2);
++			x += 4;
++			if (len > xEnd - x) break;
++			if (id == 1) {  // zip64 sizes, present only for the saturated fields
++				const uint8_t *v = x, *vEnd = x + len;
++				for (uint64_t *field : {&e.size, &e.packed, &e.offset}) {
++					if (*field != 0xFFFFFFFF) continue;
++					if (vEnd - v < 8) return InstallResult::Damaged;
++					*field = u64(v);
++					v += 8;
++				}
++			}
++			x += len;
++		}
++		entries.push_back(std::move(e));
++		pos += 46 + nameLen + extraLen + commentLen;
++	}
++	return InstallResult::Ok;
++}
++
++InstallResult writeError() { return errno == ENOSPC ? InstallResult::NoSpace : InstallResult::WriteFailed; }
++
++struct Inflater {
++	z_stream z{};
++	bool ready = inflateInit2(&z, -MAX_WBITS) == Z_OK;
++	~Inflater() { if (ready) inflateEnd(&z); }
++};
++
++InstallResult extractEntry(FILE *f, const Entry &e, const fs::path &target,
++                           const std::function<bool(uint64_t)> &wrote) {
++	uint8_t local[30];
++	if (!readAt(f, e.offset, local, 30) || u32(local) != 0x04034b50) return InstallResult::Damaged;
++	if (fseeko(f, off_t(e.offset + 30 + u16(local + 26) + u16(local + 28)), SEEK_SET) != 0) return InstallResult::Damaged;
++
++	File out(fopen(target.c_str(), "wb"));
++	if (!out) return writeError();
++
++	static constexpr size_t kChunk = 256 * 1024;
++	std::vector<uint8_t> in(kChunk), buf(kChunk);
++	uint64_t left = e.packed, written = 0;
++	uLong crc = crc32(0, nullptr, 0);
++
++	auto emit = [&](const uint8_t *data, size_t size) {
++		if (written + size > e.size) return InstallResult::Damaged;
++		if (fwrite(data, 1, size, out.get()) != size) return writeError();
++		crc = crc32(crc, data, uInt(size));
++		written += size;
++		return wrote(size) ? InstallResult::Ok : InstallResult::Cancelled;
++	};
++
++	if (e.method == 0) {
++		while (left > 0) {
++			const size_t want = size_t(std::min<uint64_t>(left, kChunk));
++			if (fread(in.data(), 1, want, f) != want) return InstallResult::Damaged;
++			left -= want;
++			const InstallResult r = emit(in.data(), want);
++			if (r != InstallResult::Ok) return r;
++		}
++	} else {
++		Inflater inf;
++		if (!inf.ready) return InstallResult::WriteFailed;
++		int state = Z_OK;
++		while (state != Z_STREAM_END) {
++			if (inf.z.avail_in == 0) {
++				const size_t want = size_t(std::min<uint64_t>(left, kChunk));
++				if (want == 0 || fread(in.data(), 1, want, f) != want) return InstallResult::Damaged;
++				left -= want;
++				inf.z.next_in = in.data();
++				inf.z.avail_in = uInt(want);
++			}
++			inf.z.next_out = buf.data();
++			inf.z.avail_out = uInt(kChunk);
++			state = inflate(&inf.z, Z_NO_FLUSH);
++			if (state != Z_OK && state != Z_STREAM_END) return InstallResult::Damaged;
++			const InstallResult r = emit(buf.data(), kChunk - inf.z.avail_out);
++			if (r != InstallResult::Ok) return r;
++		}
++	}
++	if (written != e.size || uint32_t(crc) != e.crc) return InstallResult::Damaged;
++	if (fclose(out.release()) != 0) return writeError();
++	return InstallResult::Ok;
++}
++
++bool hasFile(const fs::path &dir, const char *name) {
++	std::error_code ec;
++	for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec))
++		if (sameName(it->path().filename().string(), name)) return true;
++	return false;
++}
++
++bool hasArchives(const fs::path &dir) {
++	std::error_code ec;
++	for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec))
++		if (sameName(it->path().extension().string(), ".big")) return true;
++	return false;
++}
++
++size_t depth(const fs::path &p) { return size_t(std::distance(p.begin(), p.end())); }
++
++// Moves the contents of `from` into `to`, merging folders and replacing files.
++bool mergeInto(const fs::path &from, const fs::path &to) {
++	std::error_code ec;
++	fs::create_directories(to, ec);
++	if (ec) return false;
++	std::vector<fs::path> items;
++	for (fs::directory_iterator it(from, ec), end; !ec && it != end; it.increment(ec)) items.push_back(it->path());
++	if (ec) return false;
++	for (const fs::path &item : items) {
++		const fs::path target = to / item.filename();
++		if (fs::is_directory(item) && fs::is_directory(target)) {
++			if (!mergeInto(item, target)) return false;
++			continue;
++		}
++		fs::rename(item, target, ec);
++		if (ec) return false;
++	}
++	return true;
++}
++
++}  // namespace
++
++DataStatus inspectData(const std::string &dataDir) {
++	DataStatus s;
++	const fs::path root(dataDir);
++	s.hasExpansion = hasFile(root, "INIZH.big");
++	s.hasBase = hasFile(root / "ZH_Generals", "INI.big") || hasFile(root, "INI.big");
++	return s;
++}
++
++InstallResult extractZip(const std::string &zipPath, const std::string &destDir, const Progress &progress) {
++	File f(fopen(zipPath.c_str(), "rb"));
++	if (!f) return InstallResult::CannotOpen;
++	std::vector<Entry> entries;
++	InstallResult r = readDirectory(f.get(), entries);
++	if (r != InstallResult::Ok) return r;
++
++	std::vector<std::pair<const Entry *, fs::path>> jobs;
++	uint64_t total = 0, done = 0;
++	for (const Entry &e : entries) {
++		if (e.name.empty() || e.name.back() == '/' || e.name.back() == '\\') continue;
++		const fs::path rel = safePath(e.name);
++		if (rel.empty() || isWindowsProgram(rel)) continue;
++		if ((e.flags & 1) || (e.method != 0 && e.method != 8)) return InstallResult::Unsupported;
++		if (e.size > UINT64_MAX - total) return InstallResult::Damaged;
++		total += e.size;
++		jobs.emplace_back(&e, rel);
++	}
++
++	std::error_code ec;
++	fs::create_directories(destDir, ec);
++	if (ec) return InstallResult::WriteFailed;
++	const fs::space_info space = fs::space(destDir, ec);
++	if (!ec && space.available < total) return InstallResult::NoSpace;
++
++	for (const auto &job : jobs) {
++		const fs::path target = fs::path(destDir) / job.second;
++		fs::create_directories(target.parent_path(), ec);
++		if (ec) return InstallResult::WriteFailed;
++		r = extractEntry(f.get(), *job.first, target, [&](uint64_t n) {
++			done += n;
++			return !progress || progress(done, total);
++		});
++		if (r != InstallResult::Ok) return r;
++	}
++	return InstallResult::Ok;
++}
++
++InstallResult placeGameFiles(const std::string &stagingDir, const std::string &dataDir) {
++	const fs::path staging(stagingDir), data(dataDir);
++	fs::path expansion, base, loose;
++	auto consider = [&](const fs::path &dir) {
++		auto better = [&](const fs::path &old) { return old.empty() || depth(dir) < depth(old); };
++		// Some retail discs carry a second INIZH.big in Data/INI; it is not the game root.
++		const bool isIniDir = sameName(dir.filename().string(), "INI");
++		if (!isIniDir && hasFile(dir, "INIZH.big")) {
++			if (better(expansion)) expansion = dir;
++		} else if (!isIniDir && hasFile(dir, "INI.big")) {
++			if (better(base)) base = dir;
++		} else if (!isIniDir && hasArchives(dir) && better(loose)) {
++			loose = dir;
++		}
++	};
++	consider(staging);
++	std::error_code ec;
++	for (fs::recursive_directory_iterator it(staging, ec), end; !ec && it != end; it.increment(ec))
++		if (it->is_directory()) consider(it->path());
++	if (ec) return InstallResult::WriteFailed;
++
++	if (expansion.empty() && base.empty()) {
++		if (loose.empty()) return InstallResult::NoGameFiles;
++		return mergeInto(loose, data) ? InstallResult::Ok : InstallResult::WriteFailed;
++	}
++	// The deeper folder first, so a nested one is not carried along by its parent.
++	auto moveBase = [&] { return base.empty() || mergeInto(base, data / "ZH_Generals"); };
++	auto moveExpansion = [&] { return expansion.empty() || mergeInto(expansion, data); };
++	const bool baseFirst = depth(base) >= depth(expansion);
++	const bool ok = baseFirst ? (moveBase() && moveExpansion()) : (moveExpansion() && moveBase());
++	return ok ? InstallResult::Ok : InstallResult::WriteFailed;
++}
++
++void removeGameFiles(const std::string &dataDir) {
++	std::error_code ec;
++	std::vector<fs::path> doomed;
++	for (fs::directory_iterator it(dataDir, ec), end; !ec && it != end; it.increment(ec)) {
++		const std::string name = it->path().filename().string();
++		bool known = sameName(it->path().extension().string(), ".big");
++		for (const char *dir : {"Data", "Window", "Movies", "ZH_Generals"}) known = known || sameName(name, dir);
++		if (known) doomed.push_back(it->path());
++	}
++	for (const fs::path &p : doomed) fs::remove_all(p, ec);
++}
++
++}  // namespace gx
+diff --git a/GeneralsMD/Code/Main/GXDataInstaller.h b/GeneralsMD/Code/Main/GXDataInstaller.h
+new file mode 100644
+index 0000000..ca2e84e
+--- /dev/null
++++ b/GeneralsMD/Code/Main/GXDataInstaller.h
+@@ -0,0 +1,38 @@
++// Game-data installer: unpacks a user-supplied archive and places its files.
++// Portable C++ (no UIKit) so it can be tested off-device. GPL v3, see LICENSE.md.
++#pragma once
++#include <cstdint>
++#include <functional>
++#include <string>
++
++namespace gx {
++
++enum class InstallResult {
++	Ok,
++	CannotOpen,
++	NotZip,       // e.g. a web page was downloaded instead of the archive
++	Damaged,      // truncated archive or checksum mismatch
++	Unsupported,  // encrypted, split, or an unusual compression method
++	NoSpace,
++	WriteFailed,
++	NoGameFiles,
++	Cancelled,
++};
++
++struct DataStatus {
++	bool hasExpansion = false;  // INIZH.big
++	bool hasBase = false;       // INI.big, in ZH_Generals/ or beside INIZH.big
++	bool ready() const { return hasExpansion && hasBase; }
++};
++
++// Return false from the callback to cancel.
++using Progress = std::function<bool(uint64_t done, uint64_t total)>;
++
++DataStatus inspectData(const std::string &dataDir);
++InstallResult extractZip(const std::string &zipPath, const std::string &destDir, const Progress &progress);
++// Finds the game folders anywhere below stagingDir and moves them into dataDir.
++InstallResult placeGameFiles(const std::string &stagingDir, const std::string &dataDir);
++// Removes only known game data; user maps, saves and other files are kept.
++void removeGameFiles(const std::string &dataDir);
++
++}  // namespace gx
+diff --git a/GeneralsMD/Code/Main/GXSetup.h b/GeneralsMD/Code/Main/GXSetup.h
+new file mode 100644
+index 0000000..cb072de
+--- /dev/null
++++ b/GeneralsMD/Code/Main/GXSetup.h
+@@ -0,0 +1,9 @@
++// First-run setup screen for iOS. GPL v3, see LICENSE.md.
++#pragma once
++#include <string>
++
++// True when the app bundle itself carries the game archives.
++bool GXBundleHasGame(const std::string &bundleData);
++// Shows the setup screen and returns the data folder once the player taps Play.
++// Must be called on the main thread, before the engine creates its window.
++std::string GXRunSetup(const std::string &bundleData);
+diff --git a/GeneralsMD/Code/Main/GXSetup.mm b/GeneralsMD/Code/Main/GXSetup.mm
+new file mode 100644
+index 0000000..7614e21
+--- /dev/null
++++ b/GeneralsMD/Code/Main/GXSetup.mm
+@@ -0,0 +1,709 @@
++// First-run setup screen for iOS: background download from the player's own
++// link, or manual import from Files. GPL v3, see LICENSE.md.
++#import <UIKit/UIKit.h>
++#import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
++#import <objc/runtime.h>
++
++#include <atomic>
++#include "GXDataInstaller.h"
++#include "GXSetup.h"
++
++#pragma mark - Text
++
++static NSString *const kLanguageKey = @"GXSetupLanguage";
++static NSString *const kLinkKey = @"GXSetupLink";
++static NSString *const kWifiKey = @"GXSetupWifiOnly";
++
++static NSInteger GXLanguage() { return [NSUserDefaults.standardUserDefaults integerForKey:kLanguageKey]; }
++
++// Uzbek, Russian, English — in the order of the language switch.
++static NSString *T(NSString *uz, NSString *ru, NSString *en) {
++	switch (GXLanguage()) {
++		case 1: return ru;
++		case 2: return en;
++		default: return uz;
++	}
++}
++
++static NSString *GXSize(int64_t bytes) {
++	return [NSByteCountFormatter stringFromByteCount:bytes countStyle:NSByteCountFormatterCountStyleFile];
++}
++
++static NSString *GXMessage(gx::InstallResult r) {
++	using R = gx::InstallResult;
++	switch (r) {
++		case R::Ok: return @"";
++		case R::CannotOpen: return T(@"Faylni ochib bo'lmadi.", @"Не удалось открыть файл.", @"The file could not be opened.");
++		case R::NotZip: return T(@"Bu ZIP fayl emas. Havola sahifaga emas, faylning o'ziga olib borishi kerak.",
++			@"Это не ZIP-файл. Ссылка должна вести на сам файл, а не на страницу.",
++			@"This is not a ZIP file. The link must point to the file itself, not to a web page.");
++		case R::Damaged: return T(@"Arxiv buzilgan yoki to'liq emas. Qayta yuklang.",
++			@"Архив повреждён или неполный. Загрузите его снова.", @"The archive is damaged or incomplete. Download it again.");
++		case R::Unsupported: return T(@"Arxiv parolli, bo'lingan yoki noodatiy usulda siqilgan. Oddiy ZIP qilib qayta arxivlang.",
++			@"Архив с паролем, многотомный или сжат необычным способом. Создайте обычный ZIP.",
++			@"The archive is encrypted, split or uses an unusual compression method. Create a standard ZIP.");
++		case R::NoSpace: return T(@"Telefonda joy yetarli emas. Joy bo'shatib, qayta urinib ko'ring.",
++			@"Недостаточно места. Освободите память и повторите.", @"Not enough storage. Free up space and try again.");
++		case R::WriteFailed: return T(@"Fayllarni saqlab bo'lmadi.", @"Не удалось сохранить файлы.", @"The files could not be saved.");
++		case R::NoGameFiles: return T(@"O'yin fayllari (.big) topilmadi.", @"Файлы игры (.big) не найдены.", @"No game files (.big) were found.");
++		case R::Cancelled: return T(@"Bekor qilindi.", @"Отменено.", @"Cancelled.");
++	}
++	return @"";
++}
++
++#pragma mark - Paths
++
++static NSString *GXWorkDir() {
++	NSString *base = NSSearchPathForDirectoriesInDomains(NSApplicationSupportDirectory, NSUserDomainMask, YES).firstObject;
++	NSString *dir = [base stringByAppendingPathComponent:@"GXSetup"];
++	[NSFileManager.defaultManager createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
++	[[NSURL fileURLWithPath:dir] setResourceValue:@YES forKey:NSURLIsExcludedFromBackupKey error:nil];
++	return dir;
++}
++static NSString *GXArchivePath() { return [GXWorkDir() stringByAppendingPathComponent:@"archive.zip"]; }
++static NSString *GXResumePath() { return [GXWorkDir() stringByAppendingPathComponent:@"resume.data"]; }
++static NSString *GXStagingPath() { return [GXWorkDir() stringByAppendingPathComponent:@"staging"]; }
++static void GXRemove(NSString *path) { [NSFileManager.defaultManager removeItemAtPath:path error:nil]; }
++static BOOL GXExists(NSString *path) { return [NSFileManager.defaultManager fileExistsAtPath:path]; }
++
++// Files copied straight into Documents (the upstream layout) keep working.
++static NSString *GXDataDir() {
++	NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
++	if (gx::inspectData(docs.fileSystemRepresentation).hasExpansion) return docs;
++	NSString *dir = [docs stringByAppendingPathComponent:@"GameData"];
++	[NSFileManager.defaultManager createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
++	[[NSURL fileURLWithPath:dir] setResourceValue:@YES forKey:NSURLIsExcludedFromBackupKey error:nil];
++	return dir;
++}
++
++// Share pages of common storage services -> the direct file address.
++static NSURL *GXDirectURL(NSString *text) {
++	text = [text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
++	NSURLComponents *c = [NSURLComponents componentsWithString:text];
++	if (!c.host.length || [c.scheme caseInsensitiveCompare:@"https"] != NSOrderedSame) return nil;
++	NSString *host = c.host.lowercaseString;
++	if ([host isEqualToString:@"dropbox.com"] || [host isEqualToString:@"www.dropbox.com"]) {
++		NSMutableArray<NSURLQueryItem *> *items = [NSMutableArray array];
++		for (NSURLQueryItem *q in c.queryItems) if (![q.name isEqualToString:@"dl"]) [items addObject:q];
++		[items addObject:[NSURLQueryItem queryItemWithName:@"dl" value:@"1"]];
++		c.queryItems = items;
++	} else if ([host isEqualToString:@"drive.google.com"]) {
++		NSString *fileId = nil;
++		NSArray<NSString *> *parts = c.path.pathComponents;
++		NSUInteger d = [parts indexOfObject:@"d"];
++		if (d != NSNotFound && d + 1 < parts.count) fileId = parts[d + 1];
++		for (NSURLQueryItem *q in c.queryItems) if (!fileId && [q.name isEqualToString:@"id"]) fileId = q.value;
++		if (fileId) {
++			c = [NSURLComponents componentsWithString:@"https://drive.usercontent.google.com/download"];
++			c.queryItems = @[[NSURLQueryItem queryItemWithName:@"id" value:fileId],
++			                 [NSURLQueryItem queryItemWithName:@"export" value:@"download"],
++			                 [NSURLQueryItem queryItemWithName:@"confirm" value:@"t"]];
++		}
++	}
++	return c.URL;
++}
++
++#pragma mark - Background download
++
++@protocol GXDownloaderDelegate <NSObject>
++- (void)downloadProgress:(int64_t)done total:(int64_t)total;
++- (void)downloadFinished;
++- (void)downloadStopped:(NSString *)error;  // nil when paused by the player
++@end
++
++@interface GXDownloader : NSObject <NSURLSessionDownloadDelegate>
++@property(nonatomic, weak) id<GXDownloaderDelegate> delegate;
++@property(nonatomic, copy) void (^systemCompletion)(void);
++@property(nonatomic) NSURLSession *session;
++@property(nonatomic) NSURLSessionDownloadTask *task;
++@property(nonatomic) BOOL discarding;
++@property(nonatomic, copy) NSString *fileError;
++@end
++
++@implementation GXDownloader
++
+++ (instancetype)shared {
++	static GXDownloader *shared;
++	static dispatch_once_t once;
++	dispatch_once(&once, ^{ shared = [GXDownloader new]; });
++	return shared;
++}
++
+++ (NSString *)identifier { return [NSBundle.mainBundle.bundleIdentifier stringByAppendingString:@".gamedata"]; }
++
++// All callbacks are delivered on the main queue.
++- (void)connect:(void (^)(BOOL running))ready {
++	NSURLSessionConfiguration *config =
++		[NSURLSessionConfiguration backgroundSessionConfigurationWithIdentifier:GXDownloader.identifier];
++	config.sessionSendsLaunchEvents = YES;
++	config.discretionary = NO;
++	config.timeoutIntervalForResource = 7 * 24 * 3600;
++	self.session = [NSURLSession sessionWithConfiguration:config delegate:self delegateQueue:NSOperationQueue.mainQueue];
++	[self.session getAllTasksWithCompletionHandler:^(NSArray<NSURLSessionTask *> *tasks) {
++		dispatch_async(dispatch_get_main_queue(), ^{
++			for (NSURLSessionTask *t in tasks)
++				if (t.state == NSURLSessionTaskStateRunning && [t isKindOfClass:NSURLSessionDownloadTask.class])
++					self.task = (NSURLSessionDownloadTask *)t;
++			ready(self.task != nil);
++		});
++	}];
++}
++
++- (void)start:(NSURL *)url wifiOnly:(BOOL)wifiOnly {
++	GXRemove(GXResumePath());
++	NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:url];
++	request.allowsCellularAccess = !wifiOnly;
++	[self run:[self.session downloadTaskWithRequest:request]];
++}
++
++- (BOOL)resume {
++	NSData *data = [NSData dataWithContentsOfFile:GXResumePath()];
++	if (!data) return NO;
++	GXRemove(GXResumePath());
++	[self run:[self.session downloadTaskWithResumeData:data]];
++	return YES;
++}
++
++- (void)run:(NSURLSessionDownloadTask *)task {
++	self.discarding = NO;
++	self.fileError = nil;
++	self.task = task;
++	[task resume];
++}
++
++- (void)pause { [self.task cancelByProducingResumeData:^(NSData *data) {}]; }  // data arrives in didComplete
++
++- (void)discard {
++	self.discarding = YES;
++	[self.task cancel];
++	GXRemove(GXResumePath());
++}
++
++- (void)URLSession:(NSURLSession *)session downloadTask:(NSURLSessionDownloadTask *)task
++      didWriteData:(int64_t)bytes totalBytesWritten:(int64_t)done totalBytesExpectedToWrite:(int64_t)total {
++	if (task == self.task) [self.delegate downloadProgress:done total:total];
++}
++
++- (void)URLSession:(NSURLSession *)session downloadTask:(NSURLSessionDownloadTask *)task
++    didFinishDownloadingToURL:(NSURL *)location {
++	const NSInteger status = [task.response isKindOfClass:NSHTTPURLResponse.class]
++		? ((NSHTTPURLResponse *)task.response).statusCode : 200;
++	if (status < 200 || status > 299) {
++		self.fileError = [NSString stringWithFormat:T(@"Server faylni bermadi (xato %ld). Havolani tekshiring.",
++			@"Сервер не отдал файл (ошибка %ld). Проверьте ссылку.",
++			@"The server did not provide the file (error %ld). Check the link."), (long)status];
++		return;
++	}
++	NSError *error = nil;
++	GXRemove(GXArchivePath());
++	if (![NSFileManager.defaultManager moveItemAtURL:location toURL:[NSURL fileURLWithPath:GXArchivePath()] error:&error])
++		self.fileError = error.localizedDescription;
++}
++
++- (void)URLSession:(NSURLSession *)session task:(NSURLSessionTask *)task didCompleteWithError:(NSError *)error {
++	if (self.task && task != self.task) return;
++	self.task = nil;
++	if (self.discarding) {
++		[self.delegate downloadStopped:nil];
++		return;
++	}
++	if (error) {
++		NSData *resume = error.userInfo[NSURLSessionDownloadTaskResumeData];
++		if (resume) [resume writeToFile:GXResumePath() atomically:YES];
++		const BOOL paused = [error.domain isEqualToString:NSURLErrorDomain] && error.code == NSURLErrorCancelled;
++		[self.delegate downloadStopped:paused ? nil : error.localizedDescription];
++	} else if (self.fileError) {
++		[self.delegate downloadStopped:self.fileError];
++	} else {
++		[self.delegate downloadFinished];
++	}
++}
++
++- (void)URLSessionDidFinishEventsForBackgroundURLSession:(NSURLSession *)session {
++	void (^done)(void) = self.systemCompletion;
++	self.systemCompletion = nil;
++	if (done) done();
++}
++
++@end
++
++// SDL owns the application delegate; add the one callback iOS needs to wake the
++// app when a background download ends. Done in +load, before UIKit caches it.
++@interface GXBackgroundHook : NSObject
++@end
++@implementation GXBackgroundHook
+++ (void)load {
++	Class cls = objc_getClass("SDLUIKitDelegate");
++	SEL sel = @selector(application:handleEventsForBackgroundURLSession:completionHandler:);
++	IMP imp = imp_implementationWithBlock(^(id self_, UIApplication *app, NSString *identifier, void (^done)(void)) {
++		if ([identifier isEqualToString:GXDownloader.identifier]) GXDownloader.shared.systemCompletion = done;
++		else done();
++	});
++	if (cls) class_addMethod(cls, sel, imp, "v@:@@@?");
++}
++@end
++
++#pragma mark - Screen
++
++typedef NS_ENUM(NSInteger, GXState) { GXStateIdle, GXStateDownloading, GXStatePaused, GXStateInstalling };
++
++@interface GXSetupController : UIViewController <GXDownloaderDelegate, UIDocumentPickerDelegate, UITextFieldDelegate>
++@property(nonatomic) BOOL finished;
++@property(nonatomic) GXState state;
++@property(nonatomic, copy) NSString *message;
++@property(nonatomic) BOOL messageIsError;
++@property(nonatomic) UIScrollView *scroll;
++@property(nonatomic) UISegmentedControl *language;
++@property(nonatomic) UILabel *titleLabel, *statusLabel, *linkLabel, *wifiLabel, *progressLabel, *manualLabel, *messageLabel;
++@property(nonatomic) UITextField *link;
++@property(nonatomic) UISwitch *wifi;
++@property(nonatomic) UIStackView *wifiRow;
++@property(nonatomic) UIProgressView *progress;
++@property(nonatomic) UIButton *primary, *cancel, *pickFiles, *pickFolder, *remove, *play;
++@property(nonatomic) NSTimer *timer;
++@property(nonatomic) CFTimeInterval speedTime;
++@property(nonatomic) int64_t speedBytes;
++@property(nonatomic) double speed;
++@end
++
++@implementation GXSetupController {
++	std::atomic<bool> _cancelInstall;
++}
++
++- (UILabel *)label:(UIFontTextStyle)style {
++	UILabel *l = [UILabel new];
++	l.font = [UIFont preferredFontForTextStyle:style];
++	l.adjustsFontForContentSizeCategory = YES;
++	l.numberOfLines = 0;
++	return l;
++}
++
++- (UIButton *)button:(UIButtonConfiguration *)config action:(SEL)action {
++	config.buttonSize = UIButtonConfigurationSizeLarge;
++	UIButton *b = [UIButton buttonWithConfiguration:config primaryAction:nil];
++	[b addTarget:self action:action forControlEvents:UIControlEventTouchUpInside];
++	return b;
++}
++
++- (UIStackView *)row:(NSArray<UIView *> *)views equal:(BOOL)equal {
++	UIStackView *s = [[UIStackView alloc] initWithArrangedSubviews:views];
++	s.spacing = 12;
++	s.alignment = UIStackViewAlignmentCenter;
++	if (equal) s.distribution = UIStackViewDistributionFillEqually;
++	return s;
++}
++
++- (void)viewDidLoad {
++	[super viewDidLoad];
++	self.view.backgroundColor = UIColor.systemBackgroundColor;
++
++	self.titleLabel = [self label:UIFontTextStyleTitle1];
++	self.titleLabel.accessibilityTraits = UIAccessibilityTraitHeader;
++	self.language = [[UISegmentedControl alloc] initWithItems:@[@"O'zbek", @"Русский", @"English"]];
++	self.language.selectedSegmentIndex = GXLanguage();
++	[self.language addTarget:self action:@selector(languageChanged) forControlEvents:UIControlEventValueChanged];
++	[self.language setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
++
++	self.statusLabel = [self label:UIFontTextStyleBody];
++	self.linkLabel = [self label:UIFontTextStyleHeadline];
++	self.link = [UITextField new];
++	self.link.borderStyle = UITextBorderStyleRoundedRect;
++	self.link.placeholder = @"https://";
++	self.link.text = [NSUserDefaults.standardUserDefaults stringForKey:kLinkKey];
++	self.link.keyboardType = UIKeyboardTypeURL;
++	self.link.autocapitalizationType = UITextAutocapitalizationTypeNone;
++	self.link.autocorrectionType = UITextAutocorrectionTypeNo;
++	self.link.clearButtonMode = UITextFieldViewModeWhileEditing;
++	self.link.returnKeyType = UIReturnKeyDone;
++	self.link.delegate = self;
++	[self.link.heightAnchor constraintGreaterThanOrEqualToConstant:44].active = YES;
++
++	self.wifiLabel = [self label:UIFontTextStyleBody];
++	self.wifi = [UISwitch new];
++	NSNumber *wifiOnly = [NSUserDefaults.standardUserDefaults objectForKey:kWifiKey];
++	self.wifi.on = wifiOnly ? wifiOnly.boolValue : YES;
++	self.wifiRow = [self row:@[self.wifiLabel, self.wifi] equal:NO];
++
++	self.progress = [[UIProgressView alloc] initWithProgressViewStyle:UIProgressViewStyleDefault];
++	self.progressLabel = [self label:UIFontTextStyleSubheadline];
++	self.progressLabel.textColor = UIColor.secondaryLabelColor;
++	self.messageLabel = [self label:UIFontTextStyleBody];
++	self.manualLabel = [self label:UIFontTextStyleHeadline];
++
++	self.primary = [self button:UIButtonConfiguration.filledButtonConfiguration action:@selector(primaryTapped)];
++	self.cancel = [self button:UIButtonConfiguration.grayButtonConfiguration action:@selector(cancelTapped)];
++	self.pickFiles = [self button:UIButtonConfiguration.grayButtonConfiguration action:@selector(pickFilesTapped)];
++	self.pickFolder = [self button:UIButtonConfiguration.grayButtonConfiguration action:@selector(pickFolderTapped)];
++	self.play = [self button:UIButtonConfiguration.filledButtonConfiguration action:@selector(playTapped)];
++	UIButtonConfiguration *removeConfig = UIButtonConfiguration.plainButtonConfiguration;
++	removeConfig.baseForegroundColor = UIColor.systemRedColor;
++	self.remove = [self button:removeConfig action:@selector(removeTapped)];
++
++	UIStackView *stack = [[UIStackView alloc] initWithArrangedSubviews:@[
++		[self row:@[self.titleLabel, self.language] equal:NO], self.statusLabel, self.play,
++		self.linkLabel, self.link, self.wifiRow, self.progress, self.progressLabel,
++		[self row:@[self.primary, self.cancel] equal:YES], self.messageLabel,
++		self.manualLabel, [self row:@[self.pickFiles, self.pickFolder] equal:YES], self.remove]];
++	stack.axis = UILayoutConstraintAxisVertical;
++	stack.spacing = 12;
++	stack.translatesAutoresizingMaskIntoConstraints = NO;
++	self.scroll = [UIScrollView new];
++	self.scroll.keyboardDismissMode = UIScrollViewKeyboardDismissModeInteractive;
++	self.scroll.translatesAutoresizingMaskIntoConstraints = NO;
++	[self.scroll addSubview:stack];
++	[self.view addSubview:self.scroll];
++
++	UILayoutGuide *safe = self.view.safeAreaLayoutGuide;
++	NSLayoutConstraint *width = [stack.widthAnchor constraintEqualToAnchor:safe.widthAnchor constant:-40];
++	width.priority = UILayoutPriorityDefaultHigh;
++	[NSLayoutConstraint activateConstraints:@[
++		[self.scroll.topAnchor constraintEqualToAnchor:self.view.topAnchor],
++		[self.scroll.bottomAnchor constraintEqualToAnchor:self.view.keyboardLayoutGuide.topAnchor],
++		[self.scroll.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
++		[self.scroll.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
++		[stack.topAnchor constraintEqualToAnchor:self.scroll.contentLayoutGuide.topAnchor constant:20],
++		[stack.bottomAnchor constraintEqualToAnchor:self.scroll.contentLayoutGuide.bottomAnchor constant:-20],
++		[stack.centerXAnchor constraintEqualToAnchor:safe.centerXAnchor],
++		[stack.widthAnchor constraintLessThanOrEqualToConstant:680], width]];
++
++	[NSNotificationCenter.defaultCenter addObserver:self selector:@selector(refresh)
++		name:UIApplicationDidBecomeActiveNotification object:nil];
++	// Notices files copied in through the Files app or Finder while we are open.
++	__weak GXSetupController *weak = self;
++	self.timer = [NSTimer scheduledTimerWithTimeInterval:3 repeats:YES block:^(NSTimer *t) {
++		if (weak.state == GXStateIdle) [weak refresh];
++	}];
++
++	GXDownloader.shared.delegate = self;
++	self.state = GXExists(GXResumePath()) ? GXStatePaused : GXStateIdle;
++	[self refresh];
++	[GXDownloader.shared connect:^(BOOL running) {
++		if (running) {
++			self.state = GXStateDownloading;
++			self.progressLabel.text = T(@"Yuklanmoqda…", @"Загрузка…", @"Downloading…");
++			[self refresh];
++		} else if (GXExists(GXArchivePath()) && self.state != GXStateInstalling) {
++			[self installArchive:[NSURL fileURLWithPath:GXArchivePath()] downloaded:YES];  // finished while closed
++		}
++	}];
++}
++
++- (void)setTitle:(NSString *)title of:(UIButton *)button {
++	if ([button.configuration.title isEqualToString:title]) return;
++	UIButtonConfiguration *c = button.configuration;
++	c.title = title;
++	button.configuration = c;
++}
++
++- (void)refresh {
++	const gx::DataStatus data = gx::inspectData(GXDataDir().fileSystemRepresentation);
++	const BOOL idle = self.state == GXStateIdle, busy = self.state == GXStateInstalling;
++	const BOOL loading = self.state == GXStateDownloading, paused = self.state == GXStatePaused;
++
++	self.titleLabel.text = T(@"O'yin fayllari", @"Файлы игры", @"Game files");
++	if (data.ready())
++		self.statusLabel.text = T(@"Fayllar tayyor. O'ynashingiz mumkin.", @"Файлы готовы. Можно играть.", @"Files are ready. You can play.");
++	else if (data.hasExpansion)
++		self.statusLabel.text = T(@"Zero Hour bor, lekin asosiy Generals fayllari (INI.big) yetishmayapti. Ularni ham qo'shing.",
++			@"Zero Hour есть, но не хватает файлов основной Generals (INI.big). Добавьте их.",
++			@"Zero Hour is present, but the base Generals files (INI.big) are missing. Add them too.");
++	else if (data.hasBase)
++		self.statusLabel.text = T(@"Asosiy Generals bor, lekin Zero Hour fayllari (INIZH.big) yetishmayapti.",
++			@"Основная Generals есть, но не хватает файлов Zero Hour (INIZH.big).",
++			@"Base Generals is present, but the Zero Hour files (INIZH.big) are missing.");
++	else
++		self.statusLabel.text = T(@"O'ynash uchun o'zingiz sotib olgan o'yin fayllari kerak. Ular taxminan 3 GB; o'rnatish paytida ikki baravar joy kerak.",
++			@"Для игры нужны файлы вашей купленной копии. Это около 3 ГБ; при установке нужно вдвое больше места.",
++			@"You need the files from your own purchased copy. They take about 3 GB, and twice that while installing.");
++
++	self.linkLabel.text = T(@"Havola orqali yuklash (ZIP)", @"Загрузить по ссылке (ZIP)", @"Download from a link (ZIP)");
++	self.link.accessibilityLabel = self.linkLabel.text;
++	self.wifiLabel.text = T(@"Faqat Wi-Fi orqali", @"Только по Wi-Fi", @"Wi-Fi only");
++	self.wifi.accessibilityLabel = self.wifiLabel.text;
++	self.manualLabel.text = T(@"Qo'lda qo'shish", @"Добавить вручную", @"Add manually");
++	[self setTitle:T(@"O'ynash", @"Играть", @"Play") of:self.play];
++	[self setTitle:T(@"ZIP yoki .big fayllar", @"ZIP или файлы .big", @"ZIP or .big files") of:self.pickFiles];
++	[self setTitle:T(@"Papka tanlash", @"Выбрать папку", @"Choose folder") of:self.pickFolder];
++	[self setTitle:T(@"O'yin fayllarini o'chirish", @"Удалить файлы игры", @"Delete game files") of:self.remove];
++	[self setTitle:T(@"Bekor qilish", @"Отмена", @"Cancel") of:self.cancel];
++	[self setTitle:loading ? T(@"Pauza", @"Пауза", @"Pause")
++		: paused ? T(@"Davom ettirish", @"Продолжить", @"Resume") : T(@"Yuklab olish", @"Загрузить", @"Download") of:self.primary];
++	if (paused) self.progressLabel.text = T(@"To'xtatilgan", @"Приостановлено", @"Paused");
++
++	self.play.hidden = !data.ready() || !idle;
++	self.remove.hidden = !idle || !(data.hasExpansion || data.hasBase);
++	self.primary.hidden = busy;
++	self.cancel.hidden = idle;
++	self.progress.hidden = self.progressLabel.hidden = idle;
++	self.wifiRow.hidden = !idle;
++	self.link.enabled = idle;
++	self.pickFiles.enabled = self.pickFolder.enabled = idle;
++	self.messageLabel.text = self.message;
++	self.messageLabel.hidden = self.message.length == 0;
++	self.messageLabel.textColor = self.messageIsError ? UIColor.systemRedColor : UIColor.labelColor;
++	UIApplication.sharedApplication.idleTimerDisabled = busy;
++}
++
++- (void)show:(NSString *)message error:(BOOL)error {
++	self.message = message;
++	self.messageIsError = error;
++	[self refresh];
++	if (message.length) UIAccessibilityPostNotification(UIAccessibilityAnnouncementNotification, message);
++}
++
++- (void)languageChanged {
++	[NSUserDefaults.standardUserDefaults setInteger:self.language.selectedSegmentIndex forKey:kLanguageKey];
++	[self show:nil error:NO];
++}
++
++- (BOOL)textFieldShouldReturn:(UITextField *)field { [field resignFirstResponder]; return YES; }
++
++#pragma mark Download
++
++- (void)primaryTapped {
++	[self.view endEditing:YES];
++	if (self.state == GXStateDownloading) {
++		[GXDownloader.shared pause];
++		return;
++	}
++	self.speedTime = 0;
++	self.speed = 0;
++	if (self.state == GXStatePaused && [GXDownloader.shared resume]) {
++		self.state = GXStateDownloading;
++		self.progressLabel.text = T(@"Ulanmoqda…", @"Подключение…", @"Connecting…");
++		[self show:nil error:NO];
++		return;
++	}
++	NSURL *url = GXDirectURL(self.link.text ?: @"");
++	if (!url) {
++		self.state = GXStateIdle;
++		[self show:T(@"To'liq https:// havolani kiriting.", @"Введите полную ссылку https://", @"Enter a full https:// link.") error:YES];
++		return;
++	}
++	[NSUserDefaults.standardUserDefaults setObject:self.link.text forKey:kLinkKey];
++	[NSUserDefaults.standardUserDefaults setBool:self.wifi.on forKey:kWifiKey];
++	self.progress.progress = 0;
++	self.progressLabel.text = T(@"Ulanmoqda…", @"Подключение…", @"Connecting…");
++	self.state = GXStateDownloading;
++	[GXDownloader.shared start:url wifiOnly:self.wifi.on];
++	[self show:T(@"Ilovadan chiqsangiz ham yuklash davom etadi. Uni ilovalar ro'yxatidan surib yopmang.",
++		@"Загрузка продолжится, даже если свернуть приложение. Не закрывайте его смахиванием.",
++		@"The download continues if you leave the app. Do not swipe it away in the app switcher.") error:NO];
++}
++
++- (void)cancelTapped {
++	if (self.state == GXStateInstalling) {
++		_cancelInstall = true;
++		return;
++	}
++	[GXDownloader.shared discard];
++	self.state = GXStateIdle;
++	[self show:nil error:NO];
++}
++
++- (void)downloadProgress:(int64_t)done total:(int64_t)total {
++	if (self.state != GXStateDownloading) return;
++	const CFTimeInterval now = CACurrentMediaTime();
++	if (self.speedTime == 0 || done < self.speedBytes) {
++		self.speedTime = now;
++		self.speedBytes = done;
++	} else if (now - self.speedTime >= 1) {
++		self.speed = double(done - self.speedBytes) / (now - self.speedTime);
++		self.speedTime = now;
++		self.speedBytes = done;
++	} else {
++		return;
++	}
++	NSMutableString *text = [GXSize(done) mutableCopy];
++	if (total > 0) {
++		self.progress.progress = float(double(done) / double(total));
++		[text appendFormat:@" / %@ (%d%%)", GXSize(total), int(100.0 * double(done) / double(total))];
++	}
++	if (self.speed > 0) [text appendFormat:@" · %@/s", GXSize(int64_t(self.speed))];
++	self.progressLabel.text = text;
++}
++
++- (void)downloadStopped:(NSString *)error {
++	if (self.state != GXStateDownloading) return;
++	self.state = GXExists(GXResumePath()) ? GXStatePaused : GXStateIdle;
++	NSString *restart = self.state == GXStateIdle && !error
++		? T(@"Bu server davom ettirishni qo'llamaydi. Yuklash boshidan boshlanadi.",
++			@"Сервер не поддерживает докачку. Загрузка начнётся заново.",
++			@"This server does not support resuming. The download will start over.") : nil;
++	[self show:error ?: restart error:error != nil];
++}
++
++- (void)downloadFinished { [self installArchive:[NSURL fileURLWithPath:GXArchivePath()] downloaded:YES]; }
++
++#pragma mark Install
++
++// Runs `work` off the main thread, keeping the app alive for as long as iOS
++// allows. If the app is closed midway, a downloaded archive is retried next launch.
++- (void)install:(gx::InstallResult (^)(const gx::Progress &progress))work done:(void (^)(gx::InstallResult))done {
++	self.state = GXStateInstalling;
++	_cancelInstall = false;
++	self.progress.progress = 0;
++	self.progressLabel.text = T(@"O'rnatilmoqda…", @"Установка…", @"Installing…");
++	[self show:nil error:NO];
++
++	UIApplication *app = UIApplication.sharedApplication;
++	__block UIBackgroundTaskIdentifier background = UIBackgroundTaskInvalid;
++	void (^endBackground)(void) = ^{
++		if (background == UIBackgroundTaskInvalid) return;
++		[app endBackgroundTask:background];
++		background = UIBackgroundTaskInvalid;
++	};
++	background = [app beginBackgroundTaskWithExpirationHandler:endBackground];
++	NSString *dataDir = GXDataDir();
++	dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
++		GXRemove(GXStagingPath());
++		__block int shown = -1;
++		gx::InstallResult r = work([&](uint64_t bytes, uint64_t total) {
++			const int percent = total ? int(100.0 * double(bytes) / double(total)) : 0;
++			if (percent != shown) {
++				shown = percent;
++				dispatch_async(dispatch_get_main_queue(), ^{
++					if (self.state != GXStateInstalling) return;
++					self.progress.progress = percent / 100.0f;
++					self.progressLabel.text = [NSString stringWithFormat:@"%@ %d%%",
++						T(@"O'rnatilmoqda…", @"Установка…", @"Installing…"), percent];
++				});
++			}
++			return !self->_cancelInstall.load();
++		});
++		if (r == gx::InstallResult::Ok)
++			r = gx::placeGameFiles(GXStagingPath().fileSystemRepresentation, dataDir.fileSystemRepresentation);
++		GXRemove(GXStagingPath());
++		dispatch_async(dispatch_get_main_queue(), ^{
++			if (done) done(r);
++			self.state = GXStateIdle;
++			[self show:GXMessage(r) error:r != gx::InstallResult::Ok];
++			endBackground();
++		});
++	});
++}
++
++- (void)installArchive:(NSURL *)url downloaded:(BOOL)downloaded {
++	[self install:^gx::InstallResult(const gx::Progress &progress) {
++		const BOOL scoped = [url startAccessingSecurityScopedResource];
++		__block gx::InstallResult r = gx::InstallResult::CannotOpen;
++		NSError *error = nil;
++		const gx::Progress *report = &progress;
++		// Coordinated read: makes iCloud fetch the file first if it is not local.
++		[[NSFileCoordinator new] coordinateReadingItemAtURL:url options:0 error:&error byAccessor:^(NSURL *file) {
++			r = gx::extractZip(file.fileSystemRepresentation, GXStagingPath().fileSystemRepresentation, *report);
++		}];
++		if (scoped) [url stopAccessingSecurityScopedResource];
++		return r;
++	} done:^(gx::InstallResult r) {
++		// Keep the archive only when freeing space would let it succeed.
++		if (downloaded && r != gx::InstallResult::NoSpace) GXRemove(GXArchivePath());
++	}];
++}
++
++- (void)importItems:(NSArray<NSURL *> *)urls {
++	[self install:^gx::InstallResult(const gx::Progress &progress) {
++		NSFileManager *fm = NSFileManager.defaultManager;
++		NSString *staging = GXStagingPath();
++		[fm createDirectoryAtPath:staging withIntermediateDirectories:YES attributes:nil error:nil];
++		__block gx::InstallResult r = gx::InstallResult::Ok;
++		const gx::Progress *report = &progress;
++		NSUInteger index = 0;
++		for (NSURL *url in urls) {
++			const BOOL scoped = [url startAccessingSecurityScopedResource];
++			NSError *error = nil;
++			[[NSFileCoordinator new] coordinateReadingItemAtURL:url options:0 error:&error byAccessor:^(NSURL *item) {
++				NSError *copyError = nil;
++				NSString *target = [staging stringByAppendingPathComponent:item.lastPathComponent];
++				if (![fm copyItemAtURL:item toURL:[NSURL fileURLWithPath:target] error:&copyError])
++					r = copyError.code == NSFileWriteOutOfSpaceError ? gx::InstallResult::NoSpace : gx::InstallResult::WriteFailed;
++			}];
++			if (scoped) [url stopAccessingSecurityScopedResource];
++			if (error) r = gx::InstallResult::CannotOpen;
++			if (r != gx::InstallResult::Ok) return r;
++			if (!(*report)(++index, urls.count)) return gx::InstallResult::Cancelled;
++		}
++		return r;
++	} done:nil];
++}
++
++- (void)pick:(NSArray<UTType *> *)types multiple:(BOOL)multiple {
++	UIDocumentPickerViewController *picker = [[UIDocumentPickerViewController alloc] initForOpeningContentTypes:types];
++	picker.allowsMultipleSelection = multiple;
++	picker.delegate = self;
++	[self presentViewController:picker animated:YES completion:nil];
++}
++- (void)pickFilesTapped { [self pick:@[UTTypeZIP, UTTypeData] multiple:YES]; }
++- (void)pickFolderTapped { [self pick:@[UTTypeFolder] multiple:NO]; }
++
++- (void)documentPicker:(UIDocumentPickerViewController *)picker didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
++	if (self.state != GXStateIdle || urls.count == 0) return;
++	NSUInteger zips = 0;
++	for (NSURL *u in urls) zips += [u.pathExtension caseInsensitiveCompare:@"zip"] == NSOrderedSame;
++	if (zips == 1 && urls.count == 1) {
++		[self installArchive:urls.firstObject downloaded:NO];
++	} else if (zips > 0) {
++		[self show:T(@"ZIP fayllarni bittadan tanlang.", @"Выбирайте ZIP-файлы по одному.", @"Choose ZIP files one at a time.") error:YES];
++	} else {
++		[self importItems:urls];
++	}
++}
++
++- (void)removeTapped {
++	UIAlertController *alert = [UIAlertController
++		alertControllerWithTitle:T(@"O'yin fayllari o'chirilsinmi?", @"Удалить файлы игры?", @"Delete game files?")
++		message:T(@"Saqlangan o'yinlar va xaritalaringiz qoladi.", @"Сохранения и ваши карты останутся.", @"Your saved games and maps are kept.")
++		preferredStyle:UIAlertControllerStyleAlert];
++	[alert addAction:[UIAlertAction actionWithTitle:T(@"Bekor qilish", @"Отмена", @"Cancel") style:UIAlertActionStyleCancel handler:nil]];
++	[alert addAction:[UIAlertAction actionWithTitle:T(@"O'chirish", @"Удалить", @"Delete") style:UIAlertActionStyleDestructive
++		handler:^(UIAlertAction *a) {
++			gx::removeGameFiles(GXDataDir().fileSystemRepresentation);
++			[self show:nil error:NO];
++		}]];
++	[self presentViewController:alert animated:YES completion:nil];
++}
++
++- (void)playTapped {
++	[self.timer invalidate];
++	[NSNotificationCenter.defaultCenter removeObserver:self];
++	self.finished = YES;
++}
++
++@end
++
++#pragma mark - Entry points
++
++bool GXBundleHasGame(const std::string &bundleData) { return gx::inspectData(bundleData).hasExpansion; }
++
++std::string GXRunSetup(const std::string &bundleData) {
++	@autoreleasepool {
++		UIWindow *window = nil;
++		for (UIScene *scene in UIApplication.sharedApplication.connectedScenes)
++			if ([scene isKindOfClass:UIWindowScene.class]) window = [[UIWindow alloc] initWithWindowScene:(UIWindowScene *)scene];
++		if (!window) window = [[UIWindow alloc] initWithFrame:UIScreen.mainScreen.bounds];
++		GXSetupController *screen = [GXSetupController new];
++		window.rootViewController = screen;
++		window.windowLevel = UIWindowLevelNormal + 1;  // above SDL's launch window
++		[window makeKeyAndVisible];
++
++		// Same pumping pattern SDL uses inside its own event loop.
++		while (!screen.finished) {
++			@autoreleasepool {
++				CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.05, true);
++				CFRunLoopRunInMode((__bridge CFRunLoopMode)UITrackingRunLoopMode, 0.002, true);
++			}
++		}
++		window.hidden = YES;
++		window.rootViewController = nil;
++
++		// The engine reads fonts and settings relative to its data folder.
++		NSString *dataDir = GXDataDir();
++		NSFileManager *fm = NSFileManager.defaultManager;
++		for (NSString *item in @[@"fonts", @"dxvk.conf", @"DefaultOptions.ini"]) {
++			NSString *target = [dataDir stringByAppendingPathComponent:item];
++			if (![fm fileExistsAtPath:target])
++				[fm copyItemAtPath:[@(bundleData.c_str()) stringByAppendingPathComponent:item] toPath:target error:nil];
++		}
++		return dataDir.fileSystemRepresentation;
++	}
++}
+diff --git a/GeneralsMD/Code/Main/SDL3Main.cpp b/GeneralsMD/Code/Main/SDL3Main.cpp
+index 90239be..a07011e 100644
+--- a/GeneralsMD/Code/Main/SDL3Main.cpp
++++ b/GeneralsMD/Code/Main/SDL3Main.cpp
+@@ -43,6 +43,7 @@
+ #include <fcntl.h>
+ #include <filesystem>
+ #include <string>
++#include "GXSetup.h"
+ #endif
+ #include <algorithm>
+ #include <cstdlib>
+@@ -353,20 +354,20 @@ int main(int argc, char* argv[])
+ 		}
+ 
+ 		bool usingBundleData = false;
+-		if (bundleData[0] != '\0' && access(bundleData, R_OK) == 0) {
++		if (bundleData[0] != '\0' && GXBundleHasGame(bundleData)) {
+ 			if (chdir(bundleData) == 0) {
+ 				usingBundleData = true;
+ 				fprintf(stderr, "INFO: iOS working directory (bundle): %s\n", bundleData);
+ 			}
+ 		}
+ 		if (!usingBundleData && home != nullptr) {
+-			char docs[1024];
+-			snprintf(docs, sizeof(docs), "%s/Documents", home);
+-			if (chdir(docs) != 0) {
+-				fprintf(stderr, "WARNING: chdir(%s) failed: %s\n", docs, strerror(errno));
+-			} else {
+-				fprintf(stderr, "INFO: iOS working directory (Documents): %s\n", docs);
++			// No game data in the bundle: let the player download or import it.
++			const std::string dataDir = GXRunSetup(bundleData);
++			if (chdir(dataDir.c_str()) != 0) {
++				fprintf(stderr, "FATAL: chdir(%s) failed: %s\n", dataDir.c_str(), strerror(errno));
++				return 1;
+ 			}
++			fprintf(stderr, "INFO: iOS working directory (player data): %s\n", dataDir.c_str());
+ 		}
+ 
+ 		if (home != nullptr) {
+@@ -378,7 +379,7 @@ int main(int argc, char* argv[])
+ 			mkdir(cacheDir, 0755);
+ 			setenv("DXVK_STATE_CACHE_PATH", cacheDir, 0);
+ 
+-			if (usingBundleData) {
++			{
+ 				// Seed default settings on first run (full detail instead of the
+ 				// 2003 auto-detect, which drops unknown GPUs to Low).
+ 				char userDataDir[1024], optionsPath[1024];
+@@ -394,6 +395,9 @@ int main(int argc, char* argv[])
+ 					}
+ 				}
+ 
++			}
++
++			if (usingBundleData) {
+ 				// One-time tidy-up: remove asset copies from Documents now that
+ 				// the bundle carries them. Guarded by a sentinel so it truly runs
+ 				// once — Documents is exposed via the Files app, and anything the

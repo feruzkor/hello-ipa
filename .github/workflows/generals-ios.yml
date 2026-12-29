@@ -1,0 +1,167 @@
+name: Build Generals ZH IPA (setup screen)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [generals-ios]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-14
+    timeout-minutes: 120
+    steps:
+      - name: Get the patch
+        uses: actions/checkout@v6
+        with:
+          path: _patch
+
+      - name: Get the engine source and apply the patch
+        run: |
+          mv _patch "$RUNNER_TEMP/patch"
+          git init -q .
+          git remote add origin https://github.com/Pinaypal/GENERALS-IOS.git
+          git fetch -q --depth 1 origin 7ba469f15e79fd48388c96ecf853e10b07fc1a85
+          git checkout -q FETCH_HEAD
+          git apply --check "$RUNNER_TEMP/patch/generals/setup-screen.patch"
+          git apply "$RUNNER_TEMP/patch/generals/setup-screen.patch"
+
+      - name: Select Xcode Version
+        run: |
+          sudo xcode-select -s /Applications/Xcode_16.2.app/Contents/Developer 2>/dev/null || \
+          sudo xcode-select -s /Applications/Xcode_16.1.app/Contents/Developer 2>/dev/null || \
+          sudo xcode-select -s /Applications/Xcode_16.0.app/Contents/Developer 2>/dev/null || \
+          sudo xcode-select -s /Applications/Xcode.app/Contents/Developer
+          xcodebuild -version
+
+      - name: Checkout DXVK Fork Submodule
+        run: |
+          echo "Checking out references/fbraz3-dxvk submodule recursively..."
+          git submodule update --init --recursive references/fbraz3-dxvk
+
+      - name: Install Build Tools
+        run: |
+          echo "Installing iOS build prerequisites..."
+          echo "/opt/homebrew/bin" >> $GITHUB_PATH
+          echo "$HOME/.local/bin" >> $GITHUB_PATH
+
+          # Purge any stale Homebrew backup files to prevent inode/hardlink collisions
+          rm -rf ~/Library/Caches/Homebrew/Backup 2>/dev/null || true
+
+          # Disable brew auto-update to avoid rebuilding dependencies from source
+          export HOMEBREW_NO_AUTO_UPDATE=1
+          export HOMEBREW_NO_INSTALL_CLEANUP=1
+
+          # Meson via pipx (instant, avoids pulling in python3.13 / openssl@4 source rebuilds)
+          pipx install meson || true
+
+          # Install packages needed for iOS build
+          brew install autoconf-archive glslang xcodegen sdl3 || true
+
+          if ! command -v meson &>/dev/null; then
+            brew install meson || true
+          fi
+
+          # Ensure essential build tools are present
+          MISSING_TOOLS=()
+          for tool in cmake ninja pkg-config autoconf automake libtool; do
+            if ! command -v "$tool" &>/dev/null; then
+              MISSING_TOOLS+=("$tool")
+            fi
+          done
+          if [ ${#MISSING_TOOLS[@]} -gt 0 ]; then
+            brew install "${MISSING_TOOLS[@]}"
+          fi
+
+          cmake --version | head -1
+          ninja --version | head -1
+          meson --version | head -1
+          xcodegen --version || true
+
+      - name: Cache Vulkan SDK
+        id: cache-vulkan-sdk
+        uses: actions/cache@v5
+        with:
+          path: ~/VulkanSDK
+          key: vulkan-sdk-macos-1.4.341.1
+
+      - name: Install LunarG Vulkan SDK
+        if: steps.cache-vulkan-sdk.outputs.cache-hit != 'true'
+        run: |
+          echo "Downloading LunarG Vulkan SDK 1.4.341.1..."
+          VULKAN_ZIP="/tmp/vulkansdk-macos-1.4.341.1.zip"
+          VULKAN_URL="https://sdk.lunarg.com/sdk/download/1.4.341.1/mac/vulkansdk-macos-1.4.341.1.zip"
+          
+          curl -fL --retry 3 -o "$VULKAN_ZIP" "$VULKAN_URL"
+          mkdir -p /tmp/vulkan-extract
+          unzip -q "$VULKAN_ZIP" -d /tmp/vulkan-extract
+          
+          VULKAN_APP=$(find /tmp/vulkan-extract -name "*.app" -type d | head -1)
+          if [ -n "$VULKAN_APP" ]; then
+            INSTALLER="$VULKAN_APP/Contents/MacOS/vulkansdk-macOS-1.4.341.1"
+            INSTALL_TARGET="$HOME/VulkanSDK/1.4.341.1"
+            echo "Running Vulkan SDK installer..."
+            "$INSTALLER" --root "$INSTALL_TARGET" --accept-licenses --default-answer --confirm-command install
+          fi
+          rm -rf /tmp/vulkan-extract "$VULKAN_ZIP"
+
+      - name: Locate Vulkan SDK
+        run: |
+          SDK_DIR="$HOME/VulkanSDK/1.4.341.1/macOS"
+          if [ ! -d "$SDK_DIR" ]; then
+            SDK_DIR="$HOME/VulkanSDK/1.4.341.1"
+          fi
+          echo "VULKAN_SDK=$SDK_DIR" >> $GITHUB_ENV
+          echo "Vulkan SDK located at: $SDK_DIR"
+          ls -la "$SDK_DIR/lib" || true
+
+      - name: Setup vcpkg
+        uses: lukka/run-vcpkg@v11
+        with:
+          vcpkgGitCommitId: 'ffc071e0c08432c60c9b64f00334c0227667931b'
+
+      - name: Unshallow vcpkg for versioning
+        run: |
+          if [ -d "$VCPKG_ROOT/.git" ]; then
+            echo "Unshallowing vcpkg repository for manifest version resolution..."
+            git -C "$VCPKG_ROOT" fetch --unshallow || true
+          fi
+
+      - name: Fetch Dynamic MoltenVK & Stage Fonts
+        run: |
+          chmod +x scripts/build/ios/*.sh
+          ./scripts/build/ios/fetch-moltenvk.sh
+          ./scripts/build/ios/stage-fonts.sh
+
+      - name: Configure CMake (ios-vulkan preset)
+        run: |
+          NINJA_BIN=$(which ninja || echo "/opt/homebrew/bin/ninja")
+          echo "Using ninja at: $NINJA_BIN"
+          cmake --preset ios-vulkan -DCMAKE_MAKE_PROGRAM="$NINJA_BIN"
+
+      - name: Compile Generals Zero Hour Engine
+        run: |
+          cmake --build build/ios-vulkan --target z_generals --config RelWithDebInfo
+
+      - name: Package Unsigned iOS IPA
+        run: |
+          BUNDLE_ID=""
+          if [ -z "$BUNDLE_ID" ]; then
+            BUNDLE_ID="com.cnc.generalszh"
+          fi
+          echo "Packaging Generals Zero Hour IPA with bundle ID: $BUNDLE_ID"
+          GX_BUNDLE_ID="$BUNDLE_ID" ./scripts/build/ios/package-ios-zh.sh --dev --unsigned --ipa
+          ls -lh build/GeneralsXZH-unsigned.ipa
+
+      - name: Upload Shell IPA Artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: Generals-ZH-setup-unsigned
+          path: |
+            build/GeneralsXZH-unsigned.ipa
+            LICENSE.md
+          if-no-files-found: error
+          retention-days: 7
+
